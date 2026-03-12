@@ -78,3 +78,7 @@ class QuestionUpdate(BaseModel):
     answer_steps: Optional[List[Dict[str, Any]]] = None
     tool_ids: Optional[List[str]] = None
     mistake_ids: Optional[List[str]] = None
+
+class WorksheetRequest(BaseModel):
+    title: str
+    question_ids: List[str]

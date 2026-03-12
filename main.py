@@ -1,4 +1,6 @@
-from fastapi import FastAPI, Depends, HTTPException
+import uuid
+from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 from dotenv import load_dotenv
 import database
@@ -6,7 +8,6 @@ import schemas
 from typing import List
 import subprocess
 import os
-from fastapi import HTTPException
 from pydantic import BaseModel
 
 load_dotenv()
@@ -206,3 +207,94 @@ def render_preview(request: PreviewRequest):
 
     # Return the raw SVG string
     return {"svg": svg_content}
+
+# --- HELPER: FILE CLEANUP ---
+def cleanup_worksheet_files(*filepaths):
+    """Deletes temporary files after the response is sent."""
+    for filepath in filepaths:
+        if os.path.exists(filepath):
+            os.remove(filepath)
+
+# --- WORKSHEET GENERATION ENDPOINT ---
+@app.post("/generate-worksheet")
+def generate_worksheet(
+    request: schemas.WorksheetRequest, 
+    background_tasks: BackgroundTasks, 
+    db: Session = Depends(get_db)
+):
+    # 1. Fetch the exact questions from PostgreSQL
+    questions = db.query(database.Question).filter(database.Question.id.in_(request.question_ids)).all()
+    if not questions:
+        raise HTTPException(status_code=404, detail="None of the selected questions were found in the database.")
+
+# 2. Build the Typst file string
+    typst_code = f"""
+#set page(paper: "a4", margin: 2cm)
+#set text(lang: "he", dir: rtl, font: ("David Libre", "Noto Sans Hebrew"), size: 12pt)
+#set math.equation(numbering: "(1)", number-align: end)
+
+#align(center)[#text(size: 20pt, weight: "bold")[{request.title}]]
+#v(1cm)
+
+#let worksheet-question(topic, given, to-prove) = [
+  = #topic
+  #v(0.5em)
+  
+  // A grid keeps the Hebrew labels and the math content cleanly separated
+  #grid(
+    columns: (auto, 1fr),
+    gutter: 0.5em,
+    [*נתון:*], 
+    [#align(right)[#text(dir: ltr)[#given]]],
+    [*צריך להוכיח:*], 
+    [#align(right)[#text(dir: ltr)[#to-prove]]]
+  )
+  
+  #v(1em)
+  // Responsive answer box taking up the remainder of the page
+  #rect(width: 100%, height: 80%, stroke: 1pt + black)[]
+  
+  // Enforce one question per page
+  #pagebreak()
+]
+"""
+
+    # 3. Inject the question data into the Typst string
+    for q in questions:
+        # Wrap database content in brackets to pass as content blocks
+        topic = f"[{q.topic}]" if q.topic is not None else "[שאלה כללית]"
+        given = f"[{q.given}]" if q.given is not None else "[]"
+        to_prove = f"[{q.to_prove}]" if q.to_prove is not None else "[]"
+        
+        typst_code += f"\n#worksheet-question({topic}, {given}, {to_prove})"
+
+    # 4. Generate unique filenames
+    unique_id = uuid.uuid4().hex
+    typ_filename = f"worksheet_{unique_id}.typ"
+    pdf_filename = f"worksheet_{unique_id}.pdf"
+
+    # 5. Write the Typst code to the temporary file
+    with open(typ_filename, "w", encoding="utf-8") as f:
+        f.write(typst_code)
+
+    # 6. Compile the PDF using the Typst CLI
+    try:
+        subprocess.run(
+            ["typst", "compile", typ_filename, pdf_filename],
+            capture_output=True,
+            text=True,
+            check=True
+        )
+    except subprocess.CalledProcessError as e:
+        cleanup_worksheet_files(typ_filename)
+        raise HTTPException(status_code=400, detail=f"Typst PDF compilation failed: {e.stderr}")
+
+    # 7. Schedule the cleanup of BOTH files
+    background_tasks.add_task(cleanup_worksheet_files, typ_filename, pdf_filename)
+
+    # 8. Return the compiled PDF
+    return FileResponse(
+        path=pdf_filename, 
+        filename=f"{request.title}.pdf", 
+        media_type="application/pdf"
+    )

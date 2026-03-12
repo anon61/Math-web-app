@@ -105,7 +105,8 @@ with tab4:
                 svg_data = res.json().get("svg")
                 
                 # Render SVG with a white background so math is visible in Dark Mode
-                st.html(f"<div style='background-color: white; padding: 10px; border-radius: 5px; color: black;'>{svg_data}</div>")
+                clean_svg = svg_data.split("?>")[-1] if "?>" in svg_data else svg_data
+                st.markdown(f"<div style='background-color: white; padding: 10px; border-radius: 5px; color: black;'>{clean_svg}</div>", unsafe_allow_html=True)
             except requests.exceptions.RequestException as e:
                 error_res = getattr(e, 'response', None)
                 st.error(f"Render failed: {error_res.json() if error_res else e}")
